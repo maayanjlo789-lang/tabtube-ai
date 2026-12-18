@@ -114,3 +114,28 @@ async def sync_beats(
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+@app.post("/transcribe")
+async def transcribe_alias(
+    file: UploadFile = File(...),
+    capo: int = Form(0),
+    num_columns: int = Form(16),
+    bpm: float = Form(100.0),
+):
+    """
+    Backwards-compatible endpoint for existing TabTube clients calling /transcribe.
+    Returns both beat-sync timestamps and a basic notes array derived from onsets.
+    """
+    _ = capo
+    synced = await sync_beats(file=file, num_columns=num_columns, bpm=bpm)
+    notes = [
+        {"time": t, "notes": [{"string": 5, "fret": 0}]}
+        for t in synced["timestamps"]
+    ]
+    return {
+        "duration": synced["duration"],
+        "onsets_detected": synced["onsets_detected"],
+        "timestamps": synced["timestamps"],
+        "notes": notes,
+    }
