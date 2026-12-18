@@ -78,9 +78,9 @@ def transcribe(file: UploadFile = File(...), capo: int = Form(0)):
         _, _, events = predict(
             path,
             get_model(),
-           onset_threshold=0.6,
-            frame_threshold=0.45,
-            minimum_note_length=90,
+          onset_threshold=0.68,
+            frame_threshold=0.52,
+            minimum_note_length=120,
             minimum_frequency=float(librosa.midi_to_hz(40 + capo - 1)),
             maximum_frequency=float(librosa.midi_to_hz(64 + capo + MAX_FRET + 1)),
         )
