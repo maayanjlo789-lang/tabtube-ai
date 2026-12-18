@@ -1,127 +1,116 @@
-"""TabTube AI backend: guitar audio -> playable 6-string tab (Spotify Basic Pitch)."""
-import itertools
 import os
-import shutil
 import tempfile
-
+import shutil
+import numpy as np
 import librosa
-from basic_pitch import build_icassp_2022_model_path, FilenameSuffix
-from basic_pitch.inference import Model, predict
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-OPEN = [64, 59, 55, 50, 45, 40]  # e B G D A E  (string index 0 = high e, matches the TabTube grid rows)
-MAX_FRET = 18
-CHORD_WINDOW = 0.09
-MAX_NOTES_PER_COLUMN = 6
+app = FastAPI(title="TabTube Beat-Sync API")
 
-app = FastAPI(title="TabTube AI")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-_model = None
-
-
-def get_model():
-    global _model
-    if _model is None:
-        _model = Model(build_icassp_2022_model_path(FilenameSuffix.onnx))
-    return _model
-
-
-@app.on_event("startup")
-def warm_up():
-    get_model()
+# Allow browser requests from TabTube frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/")
 def health():
-    return {"status": "TabTube AI Ready"}
+    """Health check endpoint for Render."""
+    return {"status": "TabTube Beat-Sync Ready"}
 
 
-def candidates(pitch, capo):
-    """All (string, fret) positions that sound `pitch` with this capo."""
-    return [(s, pitch - OPEN[s] - capo) for s in range(6) if 0 <= pitch - OPEN[s] - capo <= MAX_FRET]
+@app.post("/sync-beats")
+async def sync_beats(
+    file: UploadFile = File(...),
+    num_columns: int = Form(16),
+    bpm: float = Form(100.0),
+):
+    """
+    Detects guitar pluck/strum/mute onsets in the uploaded audio/video
+    and maps `num_columns` tab columns onto those exact timestamps.
+    """
+    num_columns = max(1, min(512, int(num_columns)))
+    bpm = max(40.0, min(240.0, float(bpm)))
 
-
-def cost(choice, prev):
-    fretted = [f for _, f in choice if f > 0]
-    c = sum(f for _, f in choice) * 0.04  # mild preference for lower frets
-    if fretted:
-        c += max(0, max(fretted) - min(fretted) - 3) * 2.0  # hand span
-        if prev is not None:
-            c += abs(sum(fretted) / len(fretted) - prev) * 0.35  # stay near the last hand position
-    return c
-
-
-def best_positions(pitches, capo, prev):
-    cands = [candidates(p, capo) for p in pitches]
-    if not pitches or any(not c for c in cands):
-        return None
-    best, best_cost = None, float("inf")
-    for combo in itertools.product(*cands):
-        if len({s for s, _ in combo}) < len(combo):  # one note per string
-            continue
-        c = cost(combo, prev)
-        if c < best_cost:
-            best, best_cost = combo, c
-    return best
-
-
-@app.post("/transcribe")
-def transcribe(file: UploadFile = File(...), capo: int = Form(0)):
-    capo = max(0, min(12, capo))
     suffix = os.path.splitext(file.filename or "")[1] or ".webm"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        path = tmp.name
+    tmp_path = None
+
     try:
-        _, _, events = predict(
-            path,
-            get_model(),
-          onset_threshold=0.68,
-            frame_threshold=0.52,
-            minimum_note_length=120,
-            minimum_frequency=float(librosa.midi_to_hz(40 + capo - 1)),
-            maximum_frequency=float(librosa.midi_to_hz(64 + capo + MAX_FRET + 1)),
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            shutil.copyfileobj(file.file, tmp)
+            tmp_path = tmp.name
+
+        # Load mono audio at 22050 Hz (fast & ideal for onset detection)
+        y, sr = librosa.load(tmp_path, sr=22050, mono=True)
+        if y is None or len(y) < sr * 0.2:
+            raise HTTPException(status_code=422, detail="Audio is too short.")
+
+        duration = float(len(y) / sr)
+
+        # Trim leading/trailing silence so the first strum starts cleanly
+        y_trimmed, idx = librosa.effects.trim(y, top_db=28)
+        start_sec = float(idx[0] / sr) if len(y_trimmed) > 0 else 0.0
+        end_sec = float(idx[1] / sr) if len(y_trimmed) > 0 else duration
+
+        # Detect percussive/pluck transients (works great with Mute 'x' too!)
+        onset_env = librosa.onset.onset_strength(y=y, sr=sr, aggregate=np.median)
+        onset_frames = librosa.onset.onset_detect(
+            onset_envelope=onset_env,
+            sr=sr,
+            backtrack=True,
+            units="frames",
         )
-    except Exception as e:  # unreadable / unsupported audio
-        raise HTTPException(status_code=422, detail=f"Could not read audio: {e}")
+        onset_times = librosa.frames_to_time(onset_frames, sr=sr).tolist()
+
+        # Filter out micro-double-triggers closer than 90ms
+        clean_onsets = []
+        for t in onset_times:
+            if not clean_onsets or (t - clean_onsets[-1]) >= 0.09:
+                clean_onsets.append(float(t))
+
+        # Map tab columns to detected onsets (or evenly across active audio)
+        if len(clean_onsets) >= num_columns:
+            # Sample evenly across detected onsets to preserve phrasing
+            indices = np.linspace(0, len(clean_onsets) - 1, num_columns)
+            timestamps = [round(clean_onsets[int(round(i))], 3) for i in indices]
+        elif len(clean_onsets) >= 2:
+            # Interpolate remaining columns between detected onsets
+            src_x = np.linspace(0, num_columns - 1, len(clean_onsets))
+            dst_x = np.arange(num_columns, dtype=float)
+            interp_t = np.interp(dst_x, src_x, clean_onsets)
+            timestamps = [round(float(t), 3) for t in interp_t]
+        else:
+            # Fallback: evenly distribute across trimmed sound region
+            span_start = max(0.0, start_sec)
+            span_end = max(span_start + 0.5, end_sec)
+            timestamps = [
+                round(float(t), 3)
+                for t in np.linspace(span_start, span_end, num_columns)
+            ]
+
+        # Enforce strictly increasing timestamps
+        for i in range(1, len(timestamps)):
+            if timestamps[i] <= timestamps[i - 1]:
+                timestamps[i] = round(timestamps[i - 1] + 0.08, 3)
+
+        return {
+            "duration": round(duration, 3),
+            "onsets_detected": len(clean_onsets),
+            "timestamps": timestamps,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Could not sync audio: {e}")
     finally:
-        os.remove(path)
-
-    notes = sorted(((float(e[0]), float(e[1]), int(e[2]), float(e[3])) for e in events), key=lambda n: n[0])
-
-    # 1) group near-simultaneous notes into chords (one tab column)
-    groups, cur = [], []
-    for n in notes:
-        if cur and n[0] - cur[0][0] > CHORD_WINDOW:
-            groups.append(cur)
-            cur = []
-        cur.append(n)
-    if cur:
-        groups.append(cur)
-
-    # 2) map every group to playable (string, fret) positions
-    columns, prev = [], None
-    for g in groups:
-        by_pitch = {}
-        for _, _, p, v in g:  # same pitch twice in a group -> keep the louder one
-            if p not in by_pitch or v > by_pitch[p]:
-                by_pitch[p] = v
-        ranked = sorted(by_pitch, key=lambda p: -by_pitch[p])[:MAX_NOTES_PER_COLUMN]
-        ranked = [p for p in ranked if candidates(p, capo)]
-        combo = best_positions(ranked, capo, prev)
-        while combo is None and len(ranked) > 1:  # string clash: drop the quietest note and retry
-            ranked = ranked[:-1]
-            combo = best_positions(ranked, capo, prev)
-        if combo is None:
-            continue
-        fretted = [f for _, f in combo if f > 0]
-        if fretted:
-            prev = sum(fretted) / len(fretted)
-        columns.append({
-            "timeMs": int(round(g[0][0] * 1000)),
-            "notes": [{"string": s, "fret": f} for s, f in sorted(combo)],
-        })
-
-    return {"notes": columns}
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
