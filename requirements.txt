@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+python-multipart
+basic-pitch
+tensorflow
+librosa
+soundfile
