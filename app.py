@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 OPEN = [64, 59, 55, 50, 45, 40]  # e B G D A E  (string index 0 = high e, matches the TabTube grid rows)
 MAX_FRET = 18
-CHORD_WINDOW = 0.045  # notes starting within 45 ms of the first note of a group share one tab column
+CHORD_WINDOW = 0.09
 MAX_NOTES_PER_COLUMN = 6
 
 app = FastAPI(title="TabTube AI")
@@ -78,9 +78,9 @@ def transcribe(file: UploadFile = File(...), capo: int = Form(0)):
         _, _, events = predict(
             path,
             get_model(),
-            onset_threshold=0.5,
-            frame_threshold=0.3,
-            minimum_note_length=80,
+           onset_threshold=0.6,
+            frame_threshold=0.45,
+            minimum_note_length=90,
             minimum_frequency=float(librosa.midi_to_hz(40 + capo - 1)),
             maximum_frequency=float(librosa.midi_to_hz(64 + capo + MAX_FRET + 1)),
         )
