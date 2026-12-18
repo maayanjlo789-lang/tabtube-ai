@@ -5,7 +5,7 @@ import shutil
 import tempfile
 
 import librosa
-from basic_pitch import ICASSP_2022_MODEL_PATH
+from basic_pitch import build_icassp_2022_model_path, FilenameSuffix
 from basic_pitch.inference import Model, predict
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,7 +24,7 @@ _model = None
 def get_model():
     global _model
     if _model is None:
-        _model = Model(ICASSP_2022_MODEL_PATH)
+        _model = Model(build_icassp_2022_model_path(FilenameSuffix.onnx))
     return _model
 
 
