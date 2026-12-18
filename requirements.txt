@@ -1,7 +1,6 @@
 fastapi
 uvicorn
 python-multipart
-basic-pitch
-tensorflow-cpu==2.15.0
+basic-pitch[onnx]
 librosa
 soundfile
