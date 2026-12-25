@@ -1,8 +1,10 @@
 import os
 import tempfile
 import shutil
+import subprocess
 import numpy as np
 import librosa
+import imageio_ffmpeg
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from basic_pitch.inference import predict
@@ -10,7 +12,6 @@ from basic_pitch import ICASSP_2022_MODEL_PATH
 
 app = FastAPI(title="TabTube AI Auto-Tab API")
 
-# Allow browser requests from TabTube frontend (Netlify / local)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -19,12 +20,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Standard tuning MIDI notes: string 0 = high e (E4), string 5 = low E (E2)
 OPEN_STRING_MIDI = [64, 59, 55, 50, 45, 40]
 
 
+def convert_to_wav(input_path: str, output_path: str):
+    """Convert any phone recording (webm, mp4, m4a, mp3) to mono 22050Hz WAV using bundled ffmpeg."""
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-i", input_path,
+        "-ac", "1",
+        "-ar", "22050",
+        output_path
+    ]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+
 def midi_to_candidates(midi_pitch: int, capo: int = 0, max_fret: int = 18):
-    """Return all valid (string, fret) positions for a MIDI pitch given a capo."""
     candidates = []
     for s_idx, open_midi in enumerate(OPEN_STRING_MIDI):
         fret = midi_pitch - (open_midi + capo)
@@ -34,11 +46,6 @@ def midi_to_candidates(midi_pitch: int, capo: int = 0, max_fret: int = 18):
 
 
 def assign_fretboard_positions(note_groups, capo: int = 0):
-    """
-    Smart greedy fretboard mapper:
-    Assigns each detected chord/note group to playable (string, fret) positions
-    while minimizing hand jumps across the neck and avoiding duplicate strings.
-    """
     last_hand_pos = 2.0
     result = []
 
@@ -90,19 +97,23 @@ async def transcribe(
 ):
     capo = max(0, min(12, int(capo)))
     suffix = os.path.splitext(file.filename or "")[1] or ".webm"
-    tmp_path = None
+    raw_path = None
+    wav_path = None
 
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             shutil.copyfileobj(file.file, tmp)
-            tmp_path = tmp.name
+            raw_path = tmp.name
 
-        y, sr = librosa.load(tmp_path, sr=22050, mono=True)
+        wav_path = raw_path + ".wav"
+        convert_to_wav(raw_path, wav_path)
+
+        y, sr = librosa.load(wav_path, sr=22050, mono=True)
         if y is None or len(y) < sr * 0.25:
             raise HTTPException(status_code=422, detail="Audio is too short.")
 
         _, _, note_events = predict(
-            tmp_path,
+            wav_path,
             ICASSP_2022_MODEL_PATH,
             onset_threshold=0.5,
             frame_threshold=0.3,
@@ -146,8 +157,9 @@ async def transcribe(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Transcription failed: {e}")
     finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        for p in (raw_path, wav_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
