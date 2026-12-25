@@ -5,10 +5,12 @@ import numpy as np
 import librosa
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from basic_pitch.inference import predict
+from basic_pitch import ICASSP_2022_MODEL_PATH
 
-app = FastAPI(title="TabTube Beat-Sync API")
+app = FastAPI(title="TabTube AI Auto-Tab API")
 
-# Allow browser requests from TabTube frontend
+# Allow browser requests from TabTube frontend (Netlify / local)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,26 +19,76 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Standard tuning MIDI notes: string 0 = high e (E4), string 5 = low E (E2)
+OPEN_STRING_MIDI = [64, 59, 55, 50, 45, 40]
+
+
+def midi_to_candidates(midi_pitch: int, capo: int = 0, max_fret: int = 18):
+    """Return all valid (string, fret) positions for a MIDI pitch given a capo."""
+    candidates = []
+    for s_idx, open_midi in enumerate(OPEN_STRING_MIDI):
+        fret = midi_pitch - (open_midi + capo)
+        if 0 <= fret <= max_fret:
+            candidates.append((s_idx, fret))
+    return candidates
+
+
+def assign_fretboard_positions(note_groups, capo: int = 0):
+    """
+    Smart greedy fretboard mapper:
+    Assigns each detected chord/note group to playable (string, fret) positions
+    while minimizing hand jumps across the neck and avoiding duplicate strings.
+    """
+    last_hand_pos = 2.0
+    result = []
+
+    for group in note_groups:
+        used_strings = set()
+        mapped_notes = []
+        pitches = sorted(set(group["pitches"]))
+
+        for pitch in pitches:
+            cands = [
+                (s, f)
+                for (s, f) in midi_to_candidates(pitch, capo=capo)
+                if s not in used_strings
+            ]
+            if not cands:
+                continue
+
+            def cost(sf):
+                s, f = sf
+                jump = 0.0 if f == 0 else abs(f - last_hand_pos)
+                open_bonus = -0.6 if f == 0 else 0.0
+                return jump + open_bonus + (f * 0.08)
+
+            best_s, best_f = min(cands, key=cost)
+            used_strings.add(best_s)
+            mapped_notes.append({"string": best_s, "fret": best_f})
+
+        if mapped_notes:
+            fretted = [n["fret"] for n in mapped_notes if n["fret"] > 0]
+            if fretted:
+                last_hand_pos = float(np.mean(fretted))
+            result.append({
+                "time": round(float(group["time"]), 3),
+                "notes": sorted(mapped_notes, key=lambda n: n["string"]),
+            })
+
+    return result
+
 
 @app.get("/")
 def health():
-    """Health check endpoint for Render."""
-    return {"status": "TabTube Beat-Sync Ready"}
+    return {"status": "TabTube AI Auto-Tab Ready"}
 
 
-@app.post("/sync-beats")
-async def sync_beats(
+@app.post("/transcribe")
+async def transcribe(
     file: UploadFile = File(...),
-    num_columns: int = Form(16),
-    bpm: float = Form(100.0),
+    capo: int = Form(0),
 ):
-    """
-    Detects guitar pluck/strum/mute onsets in the uploaded audio/video
-    and maps `num_columns` tab columns onto those exact timestamps.
-    """
-    num_columns = max(1, min(512, int(num_columns)))
-    bpm = max(40.0, min(240.0, float(bpm)))
-
+    capo = max(0, min(12, int(capo)))
     suffix = os.path.splitext(file.filename or "")[1] or ".webm"
     tmp_path = None
 
@@ -45,97 +97,57 @@ async def sync_beats(
             shutil.copyfileobj(file.file, tmp)
             tmp_path = tmp.name
 
-        # Load mono audio at 22050 Hz (fast & ideal for onset detection)
         y, sr = librosa.load(tmp_path, sr=22050, mono=True)
-        if y is None or len(y) < sr * 0.2:
+        if y is None or len(y) < sr * 0.25:
             raise HTTPException(status_code=422, detail="Audio is too short.")
 
-        duration = float(len(y) / sr)
-
-        # Trim leading/trailing silence so the first strum starts cleanly
-        y_trimmed, idx = librosa.effects.trim(y, top_db=28)
-        start_sec = float(idx[0] / sr) if len(y_trimmed) > 0 else 0.0
-        end_sec = float(idx[1] / sr) if len(y_trimmed) > 0 else duration
-
-        # Detect percussive/pluck transients (works great with Mute 'x' too!)
-        onset_env = librosa.onset.onset_strength(y=y, sr=sr, aggregate=np.median)
-        onset_frames = librosa.onset.onset_detect(
-            onset_envelope=onset_env,
-            sr=sr,
-            backtrack=True,
-            units="frames",
+        _, _, note_events = predict(
+            tmp_path,
+            ICASSP_2022_MODEL_PATH,
+            onset_threshold=0.5,
+            frame_threshold=0.3,
+            minimum_note_length=65,
+            minimum_frequency=75.0,
+            maximum_frequency=1200.0,
         )
-        onset_times = librosa.frames_to_time(onset_frames, sr=sr).tolist()
 
-        # Filter out micro-double-triggers closer than 90ms
-        clean_onsets = []
-        for t in onset_times:
-            if not clean_onsets or (t - clean_onsets[-1]) >= 0.09:
-                clean_onsets.append(float(t))
+        if not note_events:
+            raise HTTPException(
+                status_code=422,
+                detail="No guitar notes were detected in this recording.",
+            )
 
-        # Map tab columns to detected onsets (or evenly across active audio)
-        if len(clean_onsets) >= num_columns:
-            # Sample evenly across detected onsets to preserve phrasing
-            indices = np.linspace(0, len(clean_onsets) - 1, num_columns)
-            timestamps = [round(clean_onsets[int(round(i))], 3) for i in indices]
-        elif len(clean_onsets) >= 2:
-            # Interpolate remaining columns between detected onsets
-            src_x = np.linspace(0, num_columns - 1, len(clean_onsets))
-            dst_x = np.arange(num_columns, dtype=float)
-            interp_t = np.interp(dst_x, src_x, clean_onsets)
-            timestamps = [round(float(t), 3) for t in interp_t]
-        else:
-            # Fallback: evenly distribute across trimmed sound region
-            span_start = max(0.0, start_sec)
-            span_end = max(span_start + 0.5, end_sec)
-            timestamps = [
-                round(float(t), 3)
-                for t in np.linspace(span_start, span_end, num_columns)
-            ]
+        events = sorted(note_events, key=lambda e: e[0])
 
-        # Enforce strictly increasing timestamps
-        for i in range(1, len(timestamps)):
-            if timestamps[i] <= timestamps[i - 1]:
-                timestamps[i] = round(timestamps[i - 1] + 0.08, 3)
+        groups = []
+        for ev in events:
+            t_start = float(ev[0])
+            midi_pitch = int(round(ev[2]))
+            if not groups or (t_start - groups[-1]["time"]) > 0.07:
+                groups.append({"time": t_start, "pitches": [midi_pitch]})
+            else:
+                groups[-1]["pitches"].append(midi_pitch)
+
+        tab_notes = assign_fretboard_positions(groups, capo=capo)
+        if not tab_notes:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not map detected notes to guitar fretboard.",
+            )
 
         return {
-            "duration": round(duration, 3),
-            "onsets_detected": len(clean_onsets),
-            "timestamps": timestamps,
+            "capo": capo,
+            "count": len(tab_notes),
+            "notes": tab_notes,
         }
 
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=422, detail=f"Could not sync audio: {e}")
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {e}")
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-
-
-@app.post("/transcribe")
-async def transcribe_alias(
-    file: UploadFile = File(...),
-    capo: int = Form(0),
-    num_columns: int = Form(16),
-    bpm: float = Form(100.0),
-):
-    """
-    Backwards-compatible endpoint for existing TabTube clients calling /transcribe.
-    Returns both beat-sync timestamps and a basic notes array derived from onsets.
-    """
-    _ = capo
-    synced = await sync_beats(file=file, num_columns=num_columns, bpm=bpm)
-    notes = [
-        {"time": t, "notes": [{"string": 5, "fret": 0}]}
-        for t in synced["timestamps"]
-    ]
-    return {
-        "duration": synced["duration"],
-        "onsets_detected": synced["onsets_detected"],
-        "timestamps": synced["timestamps"],
-        "notes": notes,
-    }
