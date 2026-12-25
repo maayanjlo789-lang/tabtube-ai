@@ -6,3 +6,4 @@ numpy
 basic-pitch
 onnxruntime
 tuttut
+imageio-ffmpeg
